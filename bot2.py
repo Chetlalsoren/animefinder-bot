@@ -1,7 +1,8 @@
 import random
 import os
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 
 from telegram import (
@@ -74,30 +75,71 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =========================
 
 async def anilist_request(query, variables=None):
+    """Send a GraphQL request to AniList and return JSON or None."""
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            response = await client.post(
+                ANILIST_URL,
+                json={"query": query, "variables": variables or {}}
+            )
+            response.raise_for_status()
+            data = response.json()
 
-    async with httpx.AsyncClient(timeout=25) as client:
+        if data.get("errors"):
+            print("AniList GraphQL Error:", data["errors"])
+            return None
 
-        response = await client.post(
-            ANILIST_URL,
-            json={
-                "query": query,
-                "variables": variables or {}
-            }
-        )
+        if not isinstance(data.get("data"), dict):
+            print("AniList returned an unexpected response:", data)
+            return None
 
-    print("AniList Status:", response.status_code)
+        return data
 
-    if response.status_code != 200:
-        print("AniList Response:", response.text)
+    except (httpx.HTTPError, ValueError) as error:
+        print("AniList request failed:", error)
         return None
 
-    data = response.json()
 
-    if "errors" in data:
-        print("GraphQL Error:", data["errors"])
-        return None
+def safe_html(value, fallback="Unknown"):
+    """Escape API/user text before inserting it into Telegram HTML."""
+    if value is None or value == "":
+        value = fallback
+    return html.escape(str(value), quote=True)
 
-    return data
+
+def anime_title(anime):
+    title = anime.get("title") or {}
+    return title.get("english") or title.get("romaji") or "Untitled Anime"
+
+
+def anime_year(anime):
+    start_date = anime.get("startDate") or {}
+    return start_date.get("year") or "Unknown"
+
+
+def anime_rating(anime):
+    score = anime.get("averageScore")
+    return f"{score / 10:.1f}/10" if score else "N/A"
+
+
+async def send_anime_card(message, anime, reply_target):
+    """Send an anime card without exceeding Telegram caption limits."""
+    cover = (anime.get("coverImage") or {}).get("large")
+    try:
+        if cover and len(message) <= 1000:
+            await reply_target.reply_photo(
+                photo=cover,
+                caption=message,
+                parse_mode="HTML"
+            )
+        elif cover:
+            await reply_target.reply_photo(photo=cover)
+            await reply_target.reply_text(message, parse_mode="HTML")
+        else:
+            await reply_target.reply_text(message, parse_mode="HTML")
+    except Exception as error:
+        print("Could not send anime poster; sending text:", error)
+        await reply_target.reply_text(message, parse_mode="HTML")
 
 
 # =========================
@@ -182,7 +224,7 @@ async def search_anime(update, context):
         context.user_data["search_mode"] = False
         return
 
-    anime_list = data["data"]["Page"]["media"]
+    anime_list = data.get("data", {}).get("Page", {}).get("media", [])
 
     if not anime_list:
 
@@ -206,38 +248,39 @@ async def search_anime(update, context):
 
     for i, anime in enumerate(anime_list, start=1):
 
-        english = anime["title"]["english"]
-        romaji = anime["title"]["romaji"]
+        title_data = anime.get("title") or {}
+        english = title_data.get("english")
+        romaji = title_data.get("romaji") or "Unknown"
 
         title = english or romaji
 
-        year = anime["startDate"]["year"]
+        year = (anime.get("startDate") or {}).get("year")
 
         if not year:
             year = "Unknown"
 
-        episodes = anime["episodes"]
+        episodes = anime.get("episodes")
 
         if not episodes:
             episodes = "Unknown"
 
-        score = anime["averageScore"]
+        score = anime.get("averageScore")
 
         if score:
             rating = f"{score / 10:.1f}/10"
         else:
             rating = "N/A"
 
-        genres = anime["genres"]
+        genres = anime.get("genres") or []
 
         if genres:
             genre_text = ", ".join(genres[:5])
         else:
             genre_text = "N/A"
 
-        status = anime["status"]
+        status = anime.get("status")
 
-        description = anime["description"]
+        description = anime.get("description")
 
         if not description:
             description = "Description available nahi hai."
@@ -247,17 +290,17 @@ async def search_anime(update, context):
         )
 
         if len(description) > 300:
-            description = description[:300] + "..."
+            description = description[:180] + "..."
 
         message = (
-            f"🎬 <b>{i}. {title}</b>\n\n"
-            f"🇯🇵 Romaji: {romaji}\n"
-            f"📅 Year: {year}\n"
+            f"🎬 <b>{i}. {safe_html(title)}</b>\n\n"
+            f"🇯🇵 Romaji: {safe_html(romaji)}\n"
+            f"📅 Year: {safe_html(year)}\n"
             f"📺 Episodes: {episodes}\n"
             f"⭐ Rating: {rating}\n"
-            f"📌 Status: {status}\n"
-            f"🎭 Genres: {genre_text}\n\n"
-            f"📝 {description}"
+            f"📌 Status: {safe_html(status)}\n"
+            f"🎭 Genres: {safe_html(genre_text)}\n\n"
+            f"📝 {safe_html(description)}"
         )
 
         # =====================
@@ -270,7 +313,7 @@ async def search_anime(update, context):
 
             message += "\n\n🔗 <b>Official / External Links:</b>\n"
 
-            for link in links[:5]:
+            for link in links[:3]:
 
                 site = link.get("site")
                 url = link.get("url")
@@ -278,14 +321,14 @@ async def search_anime(update, context):
                 if site and url:
 
                     message += (
-                        f'• <a href="{url}">{site}</a>\n'
+                        f'• <a href="{safe_html(url)}">{safe_html(site)}</a>\n'
                     )
 
         # AniList page
         if anime.get("siteUrl"):
 
             message += (
-                f'\n📚 <a href="{anime["siteUrl"]}">'
+                f'\n📚 <a href="{safe_html(anime.get("siteUrl"))}">'
                 f'View on AniList</a>'
             )
 
@@ -296,22 +339,7 @@ async def search_anime(update, context):
             "ke according change ho sakti hai."
         )
 
-        poster = anime["coverImage"]["large"]
-
-        if poster:
-
-            await update.message.reply_photo(
-                photo=poster,
-                caption=message,
-                parse_mode="HTML"
-            )
-
-        else:
-
-            await update.message.reply_text(
-                message,
-                parse_mode="HTML"
-            )
+        await send_anime_card(message, anime, update.message)
 
 
 # =========================
@@ -367,7 +395,7 @@ async def random_anime(update, context):
         )
         return
 
-    anime_list = data["data"]["Page"]["media"]
+    anime_list = data.get("data", {}).get("Page", {}).get("media", [])
 
     if not anime_list:
         await update.message.reply_text(
@@ -377,13 +405,13 @@ async def random_anime(update, context):
 
     anime = random.choice(anime_list)
 
-    title = anime["title"]["english"] or anime["title"]["romaji"]
+    title = safe_html(anime_title(anime))
 
-    year = anime["startDate"]["year"] or "Unknown"
+    year = (anime.get("startDate") or {}).get("year") or "Unknown"
 
-    episodes = anime["episodes"] or "Unknown"
+    episodes = anime.get("episodes") or "Unknown"
 
-    score = anime["averageScore"]
+    score = anime.get("averageScore")
 
     rating = (
         f"{score / 10:.1f}/10"
@@ -391,26 +419,20 @@ async def random_anime(update, context):
         else "N/A"
     )
 
-    genres = ", ".join(
-        anime["genres"][:5]
-    )
+    genres = safe_html(", ".join((anime.get("genres") or [])[:5]))
 
     message = (
         "🎯 <b>Random Anime</b>\n\n"
         f"🎬 <b>{title}</b>\n"
-        f"📅 Year: {year}\n"
+        f"📅 Year: {safe_html(year)}\n"
         f"📺 Episodes: {episodes}\n"
         f"⭐ Rating: {rating}\n"
         f"🎭 Genres: {genres}\n\n"
-        f'📚 <a href="{anime["siteUrl"]}">'
+        f'📚 <a href="{safe_html(anime.get("siteUrl"))}">'
         "View on AniList</a>"
     )
 
-    await update.message.reply_photo(
-        photo=anime["coverImage"]["large"],
-        caption=message,
-        parse_mode="HTML"
-    )
+    await send_anime_card(message, anime, update.message)
 
 
 # =========================
@@ -464,15 +486,15 @@ async def trending_anime(update, context):
         )
         return
 
-    anime_list = data["data"]["Page"]["media"]
+    anime_list = data.get("data", {}).get("Page", {}).get("media", [])
 
     for i, anime in enumerate(anime_list, start=1):
 
-        title = anime["title"]["english"] or anime["title"]["romaji"]
+        title = safe_html(anime_title(anime))
 
-        year = anime["startDate"]["year"] or "Unknown"
+        year = (anime.get("startDate") or {}).get("year") or "Unknown"
 
-        score = anime["averageScore"]
+        score = anime.get("averageScore")
 
         rating = (
             f"{score / 10:.1f}/10"
@@ -482,17 +504,13 @@ async def trending_anime(update, context):
 
         message = (
             f"🔥 <b>{i}. {title}</b>\n"
-            f"📅 {year}\n"
+            f"📅 {safe_html(year)}\n"
             f"⭐ {rating}\n\n"
-            f'<a href="{anime["siteUrl"]}">'
+            f'<a href="{safe_html(anime.get("siteUrl"))}">'
             "View Details</a>"
         )
 
-        await update.message.reply_photo(
-            photo=anime["coverImage"]["large"],
-            caption=message,
-            parse_mode="HTML"
-        )
+        await send_anime_card(message, anime, update.message)
 
 
 # =========================
@@ -546,13 +564,13 @@ async def top_rated(update, context):
         )
         return
 
-    anime_list = data["data"]["Page"]["media"]
+    anime_list = data.get("data", {}).get("Page", {}).get("media", [])
 
     for i, anime in enumerate(anime_list, start=1):
 
-        title = anime["title"]["english"] or anime["title"]["romaji"]
+        title = safe_html(anime_title(anime))
 
-        score = anime["averageScore"]
+        score = anime.get("averageScore")
 
         rating = (
             f"{score / 10:.1f}/10"
@@ -563,17 +581,12 @@ async def top_rated(update, context):
         message = (
             f"🏆 <b>{i}. {title}</b>\n\n"
             f"⭐ Rating: {rating}\n"
-            f"📅 Year: "
-            f"{anime['startDate']['year'] or 'Unknown'}\n\n"
-            f'<a href="{anime["siteUrl"]}">'
+            f"📅 Year: {safe_html(anime_year(anime))}\n\n"
+            f'<a href="{safe_html(anime.get("siteUrl"))}">'
             "View Details</a>"
         )
 
-        await update.message.reply_photo(
-            photo=anime["coverImage"]["large"],
-            caption=message,
-            parse_mode="HTML"
-        )
+        await send_anime_card(message, anime, update.message)
 
 
 # =========================
@@ -581,39 +594,16 @@ async def top_rated(update, context):
 # =========================
 
 async def recently_released(update, context):
-
-    await update.message.reply_text(
-        "🆕 Recently released anime load ho rahe hain..."
-    )
+    await update.message.reply_text("🆕 Recently released anime load ho rahe hain...")
 
     query = """
     query {
-
         Page(page: 1, perPage: 10) {
-
-            media(
-                type: ANIME,
-                isAdult: false,
-                sort: START_DATE_DESC
-            ) {
-
-                title {
-                    romaji
-                    english
-                }
-
-                startDate {
-                    year
-                    month
-                    day
-                }
-
+            media(type: ANIME, isAdult: false, sort: START_DATE_DESC) {
+                title { romaji english }
+                startDate { year month day }
                 averageScore
-
-                coverImage {
-                    large
-                }
-
+                coverImage { large }
                 siteUrl
             }
         }
@@ -621,52 +611,29 @@ async def recently_released(update, context):
     """
 
     data = await anilist_request(query)
-
     if not data:
-
-        await update.message.reply_text(
-            "❌ Recent anime data nahi mila."
-        )
+        await update.message.reply_text("❌ Recent anime data nahi mila. Thodi der baad try karo.")
         return
 
-    anime_list = data["data"]["Page"]["media"]
+    anime_list = data.get("data", {}).get("Page", {}).get("media", [])
+    if not anime_list:
+        await update.message.reply_text("😔 Abhi recently released anime nahi mile.")
+        return
 
     for i, anime in enumerate(anime_list, start=1):
-
-        title = anime["title"]["english"] or anime["title"]["romaji"]
-
-        date = anime["startDate"]
-
-        if date["year"]:
-
-            release_date = (
-                f"{date['day'] or '?'}/"
-                f"{date['month'] or '?'}/"
-                f"{date['year']}"
-            )
-
-        else:
-            release_date = "Unknown"
-
+        date = anime.get("startDate") or {}
+        release_date = (
+            f"{date.get('day') or '?'}/{date.get('month') or '?'}/{date.get('year')}"
+            if date.get("year") else "Unknown"
+        )
+        site_url = anime.get("siteUrl") or "https://anilist.co"
         message = (
-            f"🆕 <b>{i}. {title}</b>\n\n"
-            f"📅 Release: {release_date}\n"
-            f"⭐ Rating: "
-            f"{(anime['averageScore'] / 10):.1f}/10"
-            if anime["averageScore"]
-            else "⭐ Rating: N/A"
+            f"🆕 <b>{i}. {safe_html(anime_title(anime))}</b>\n\n"
+            f"📅 Release: {safe_html(release_date)}\n"
+            f"⭐ Rating: {safe_html(anime_rating(anime))}\n\n"
+            f'<a href="{safe_html(site_url)}">View Details</a>'
         )
-
-        message += (
-            f'\n\n<a href="{anime["siteUrl"]}">'
-            "View Details</a>"
-        )
-
-        await update.message.reply_photo(
-            photo=anime["coverImage"]["large"],
-            caption=message,
-            parse_mode="HTML"
-        )
+        await send_anime_card(message, anime, update.message)
 
 
 # =========================
@@ -716,8 +683,8 @@ async def show_genres(update, context):
                 callback_data="genre_School"
             ),
             InlineKeyboardButton(
-                "🥋 Martial Arts",
-                callback_data="genre_Martial-Arts"
+                "🎭 Drama",
+                callback_data="genre_Drama"
             )
         ],
 
@@ -783,7 +750,7 @@ async def genre_search(update, context, genre):
         )
         return
 
-    anime_list = data["data"]["Page"]["media"]
+    anime_list = data.get("data", {}).get("Page", {}).get("media", [])
 
     await update.callback_query.message.reply_text(
         f"🎭 <b>{genre} Anime</b>",
@@ -792,9 +759,9 @@ async def genre_search(update, context, genre):
 
     for i, anime in enumerate(anime_list, start=1):
 
-        title = anime["title"]["english"] or anime["title"]["romaji"]
+        title = safe_html(anime_title(anime))
 
-        score = anime["averageScore"]
+        score = anime.get("averageScore")
 
         rating = (
             f"{score / 10:.1f}/10"
@@ -804,18 +771,13 @@ async def genre_search(update, context, genre):
 
         message = (
             f"🎬 <b>{i}. {title}</b>\n"
-            f"📅 Year: "
-            f"{anime['startDate']['year'] or 'Unknown'}\n"
+            f"📅 Year: {safe_html(anime_year(anime))}\n"
             f"⭐ Rating: {rating}\n\n"
-            f'<a href="{anime["siteUrl"]}">'
+            f'<a href="{safe_html(anime.get("siteUrl"))}">'
             "View Details</a>"
         )
 
-        await update.callback_query.message.reply_photo(
-            photo=anime["coverImage"]["large"],
-            caption=message,
-            parse_mode="HTML"
-        )
+        await send_anime_card(message, anime, update.callback_query.message)
 
 
 # =========================
@@ -850,7 +812,14 @@ async def button_handler(update, context):
 
 async def menu_handler(update, context):
 
-    text = update.message.text
+    text = (update.message.text or "").strip()
+    menu_options = {
+        "🔎 Search", "🎯 Random Anime", "🔥 Trending Anime", "📊 Top Rated",
+        "🆕 Recently Released", "🎭 Genres", "⭐ Best Anime", "🇨🇳 Best Donghua",
+        "❤️ Favorites", "📺 Where to Watch", "💡 Recommendations", "⚙️ Settings"
+    }
+    if text in menu_options and text != "🔎 Search":
+        context.user_data["search_mode"] = False
 
     if text == "🔎 Search":
 
@@ -973,7 +942,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def start_http_server():
     port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     print(f"HTTP server listening on port {port}")
     server.serve_forever()
 
